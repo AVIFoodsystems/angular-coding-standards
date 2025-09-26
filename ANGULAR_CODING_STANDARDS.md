@@ -14,6 +14,15 @@
 - [10. Performance & Best Practices](#10-performance--best-practices)
 - [11. Security & Accessibility](#11-security--accessibility)
 - [12. Documentation Standards](#12-documentation-standards)
+- [13. Error Handling & Logging](#13-error-handling--logging)
+- [14. Internationalization (i18n)](#14-internationalization-i18n)
+- [15. Environment Configuration](#15-environment-configuration)
+- [16. Performance Monitoring](#16-performance-monitoring)
+- [17. HTTP Interceptor Standards](#17-http-interceptor-standards)
+- [18. Bundle Size and Performance Budgets](#18-bundle-size-and-performance-budgets)
+- [19. ESLint/Prettier Configuration](#19-eslintprettier-configuration)
+- [20. Pre-commit Hooks](#20-pre-commit-hooks)
+- [21. Quick Reference](#21-quick-reference)
 
 ---
 
@@ -3293,3 +3302,1682 @@ This document is living and should be updated as:
 - Project requirements change and grow
 
 Regular review and updates ensure these standards remain relevant and valuable for the team's continued success.
+
+---
+
+## 13. Error Handling & Logging
+
+### 13.1 Logging Strategy
+
+**Team Agreement**: Use differentiated log levels per environment with centralized error tracking.
+
+#### Log Levels by Environment
+
+```typescript
+// libs/core/logging/src/lib/logger.service.ts
+import { Injectable } from '@angular/core';
+
+export enum LogLevel {
+  DEBUG = 0,
+  INFO = 1,
+  WARN = 2,
+  ERROR = 3
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class LoggerService {
+  private readonly logLevel: LogLevel;
+
+  constructor() {
+    // Environment-specific log levels
+    this.logLevel = this.getLogLevel();
+  }
+
+  private getLogLevel(): LogLevel {
+    const env = environment.production ? 'prod' :
+                environment.staging ? 'staging' : 'dev';
+
+    switch (env) {
+      case 'dev':
+        return LogLevel.DEBUG;
+      case 'staging':
+        return LogLevel.INFO;
+      case 'prod':
+        return LogLevel.WARN;
+      default:
+        return LogLevel.INFO;
+    }
+  }
+
+  debug(message: string, context?: any): void {
+    if (this.logLevel <= LogLevel.DEBUG) {
+      console.debug(`[DEBUG] ${message}`, context);
+    }
+  }
+
+  info(message: string, context?: any): void {
+    if (this.logLevel <= LogLevel.INFO) {
+      console.info(`[INFO] ${message}`, context);
+    }
+  }
+
+  warn(message: string, context?: any): void {
+    if (this.logLevel <= LogLevel.WARN) {
+      console.warn(`[WARN] ${message}`, context);
+    }
+  }
+
+  error(message: string, error?: Error | any, context?: any): void {
+    console.error(`[ERROR] ${message}`, error, context);
+
+    // Send to Sentry in staging/prod
+    if (environment.production || environment.staging) {
+      this.sendToSentry(message, error, context);
+    }
+  }
+
+  private sendToSentry(message: string, error?: any, context?: any): void {
+    // Sentry integration will be implemented here
+    // For now, this is a placeholder for the agreed approach
+  }
+}
+```
+
+### 13.2 Error Handling Patterns
+
+#### Global Error Handler
+
+```typescript
+// libs/core/error-handling/src/lib/global-error-handler.ts
+import { ErrorHandler, Injectable, inject } from '@angular/core';
+import { LoggerService } from '@avi-web/core/logging';
+import { NotificationService } from '@avi-web/core/ui';
+
+@Injectable()
+export class GlobalErrorHandler implements ErrorHandler {
+  private logger = inject(LoggerService);
+  private notificationService = inject(NotificationService);
+
+  handleError(error: any): void {
+    // Log all errors
+    this.logger.error('Unhandled error occurred', error);
+
+    // Show user-friendly notification based on error type
+    this.showErrorNotification(error);
+  }
+
+  private showErrorNotification(error: any): void {
+    let message = 'An unexpected error occurred';
+    let severity: 'error' | 'warn' | 'info' = 'error';
+
+    if (error?.status >= 400 && error?.status < 500) {
+      message = 'Please check your input and try again';
+      severity = 'warn';
+    } else if (error?.status >= 500) {
+      message = 'Server error - please try again later';
+      severity = 'error';
+    }
+
+    this.notificationService.show({
+      message,
+      severity,
+      duration: 5000
+    });
+  }
+}
+```
+
+### 13.3 HTTP Error Handling
+
+```typescript
+// libs/core/network/src/lib/error-interceptor.ts
+import { HttpInterceptor, HttpRequest, HttpHandler, HttpErrorResponse } from '@angular/common/http';
+import { Injectable, inject } from '@angular/core';
+import { Observable, throwError } from 'rxjs';
+import { catchError } from 'rxjs/operators';
+import { LoggerService } from '@avi-web/core/logging';
+
+@Injectable()
+export class ErrorInterceptor implements HttpInterceptor {
+  private logger = inject(LoggerService);
+
+  intercept(request: HttpRequest<any>, next: HttpHandler): Observable<any> {
+    return next.handle(request).pipe(
+      catchError((error: HttpErrorResponse) => {
+        // Log HTTP errors with context
+        this.logger.error(
+          `HTTP Error: ${error.status} ${error.statusText}`,
+          error,
+          {
+            url: request.url,
+            method: request.method,
+            body: this.sanitizeRequestBody(request.body)
+          }
+        );
+
+        return throwError(() => error);
+      })
+    );
+  }
+
+  private sanitizeRequestBody(body: any): any {
+    if (!body) return body;
+
+    // Remove sensitive data from logs (PII protection)
+    const sensitiveFields = ['password', 'ssn', 'creditCard', 'email'];
+    const sanitized = { ...body };
+
+    sensitiveFields.forEach(field => {
+      if (sanitized[field]) {
+        sanitized[field] = '[REDACTED]';
+      }
+    });
+
+    return sanitized;
+  }
+}
+```
+
+### 13.4 Component Error Boundaries
+
+```typescript
+// libs/core/ui/src/lib/error-boundary.component.ts
+import { Component, Input, signal, computed } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { MatButtonModule } from '@angular/material/button';
+import { MatIconModule } from '@angular/material/icon';
+import { LoggerService } from '@avi-web/core/logging';
+
+@Component({
+  selector: 'core-error-boundary',
+  standalone: true,
+  imports: [CommonModule, MatButtonModule, MatIconModule],
+  template: `
+    @if (hasError()) {
+      <div class="error-boundary">
+        <mat-icon color="warn">error</mat-icon>
+        <h3>Something went wrong</h3>
+        <p>{{ friendlyMessage() }}</p>
+        <button mat-raised-button color="primary" (click)="retry()">
+          Try Again
+        </button>
+      </div>
+    } @else {
+      <ng-content></ng-content>
+    }
+  `
+})
+export class ErrorBoundaryComponent {
+  @Input() error = signal<Error | null>(null);
+  @Input() onRetry?: () => void;
+
+  hasError = computed(() => this.error() !== null);
+
+  friendlyMessage = computed(() => {
+    const error = this.error();
+    if (!error) return '';
+
+    // Return user-friendly messages based on error type
+    if (error.message.includes('Network')) {
+      return 'Please check your internet connection and try again.';
+    }
+    if (error.message.includes('Unauthorized')) {
+      return 'Please log in again to continue.';
+    }
+    return 'An unexpected error occurred. Please try again.';
+  });
+
+  constructor(private logger: LoggerService) {}
+
+  retry(): void {
+    this.error.set(null);
+    if (this.onRetry) {
+      this.onRetry();
+    }
+  }
+}
+```
+
+---
+
+## 14. Internationalization (i18n)
+
+### 14.1 Current Approach
+
+**Team Agreement**: Start with English-only implementation, with infrastructure ready for future localization.
+
+#### English-Only Configuration
+
+```typescript
+// libs/core/i18n/src/lib/i18n.config.ts
+export const I18N_CONFIG = {
+  defaultLanguage: 'en-US',
+  supportedLanguages: ['en-US'], // Ready for expansion
+  dateFormat: 'MM/dd/yyyy', // US format
+  currencyFormat: 'USD',
+  numberFormat: 'en-US'
+} as const;
+```
+
+### 14.2 Localization Infrastructure
+
+#### Text Management Service
+
+```typescript
+// libs/core/i18n/src/lib/text.service.ts
+import { Injectable } from '@angular/core';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class TextService {
+  private texts = new Map<string, string>();
+
+  constructor() {
+    // Load English text resources
+    this.loadEnglishTexts();
+  }
+
+  getText(key: string, params?: Record<string, any>): string {
+    let text = this.texts.get(key) || key;
+
+    // Simple parameter substitution
+    if (params) {
+      Object.entries(params).forEach(([param, value]) => {
+        text = text.replace(`{{${param}}}`, String(value));
+      });
+    }
+
+    return text;
+  }
+
+  private loadEnglishTexts(): void {
+    // English text resources
+    const englishTexts = {
+      'common.save': 'Save',
+      'common.cancel': 'Cancel',
+      'common.delete': 'Delete',
+      'common.edit': 'Edit',
+      'common.loading': 'Loading...',
+      'error.network': 'Network connection failed',
+      'error.unauthorized': 'Please log in to continue',
+      'account.created': 'Account "{{name}}" was created successfully',
+      'invoice.processed': 'Invoice {{number}} has been processed'
+    };
+
+    Object.entries(englishTexts).forEach(([key, value]) => {
+      this.texts.set(key, value);
+    });
+  }
+}
+```
+
+#### Date and Number Formatting
+
+```typescript
+// libs/core/i18n/src/lib/format.service.ts
+import { Injectable } from '@angular/core';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class FormatService {
+  private readonly locale = 'en-US';
+
+  formatDate(date: Date | string, format: 'short' | 'medium' | 'long' = 'short'): string {
+    const dateObj = typeof date === 'string' ? new Date(date) : date;
+
+    const options: Intl.DateTimeFormatOptions = {
+      short: { month: 'numeric', day: 'numeric', year: 'numeric' },
+      medium: { month: 'short', day: 'numeric', year: 'numeric' },
+      long: { month: 'long', day: 'numeric', year: 'numeric' }
+    }[format];
+
+    return new Intl.DateTimeFormat(this.locale, options).format(dateObj);
+  }
+
+  formatCurrency(amount: number): string {
+    return new Intl.NumberFormat(this.locale, {
+      style: 'currency',
+      currency: 'USD'
+    }).format(amount);
+  }
+
+  formatNumber(value: number, decimals = 2): string {
+    return new Intl.NumberFormat(this.locale, {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals
+    }).format(value);
+  }
+}
+```
+
+### 14.3 Future Expansion Readiness
+
+#### Research Spike Preparation
+
+```typescript
+// Future expansion interface (not implemented yet)
+export interface LocalizationService {
+  loadLanguage(languageCode: string): Promise<void>;
+  switchLanguage(languageCode: string): void;
+  getCurrentLanguage(): string;
+  getSupportedLanguages(): string[];
+}
+
+// Future text loading strategy
+export interface TextLoader {
+  loadTexts(languageCode: string): Promise<Record<string, string>>;
+}
+```
+
+---
+
+## 15. Environment Configuration
+
+### 15.1 GitHub Secrets Integration
+
+**Team Agreement**: Use GitHub secrets for environment management with feature flag capability.
+
+#### Environment Configuration Structure
+
+```typescript
+// libs/core/environments/src/lib/environment.interface.ts
+export interface Environment {
+  production: boolean;
+  staging: boolean;
+  development: boolean;
+  apiUrl: string;
+  apiKey: string;
+  features: FeatureFlags;
+  logging: LoggingConfig;
+  monitoring: MonitoringConfig;
+}
+
+export interface FeatureFlags {
+  enableNewInvoiceFlow: boolean;
+  enableAdvancedReporting: boolean;
+  enableBetaFeatures: boolean;
+  maintenanceMode: boolean;
+}
+
+export interface LoggingConfig {
+  level: 'debug' | 'info' | 'warn' | 'error';
+  enableConsoleLogging: boolean;
+  enableSentryLogging: boolean;
+  sentryDsn?: string;
+}
+
+export interface MonitoringConfig {
+  enablePerformanceMonitoring: boolean;
+  enableErrorTracking: boolean;
+  enableUserAnalytics: boolean;
+}
+```
+
+#### Environment Files
+
+```typescript
+// libs/core/environments/src/lib/environment.ts
+import { Environment } from './environment.interface';
+
+export const environment: Environment = {
+  production: false,
+  staging: false,
+  development: true,
+  apiUrl: 'http://localhost:3000/api',
+  apiKey: 'dev-api-key',
+  features: {
+    enableNewInvoiceFlow: true,
+    enableAdvancedReporting: false,
+    enableBetaFeatures: true,
+    maintenanceMode: false
+  },
+  logging: {
+    level: 'debug',
+    enableConsoleLogging: true,
+    enableSentryLogging: false
+  },
+  monitoring: {
+    enablePerformanceMonitoring: false,
+    enableErrorTracking: false,
+    enableUserAnalytics: false
+  }
+};
+```
+
+```typescript
+// libs/core/environments/src/lib/environment.prod.ts
+import { Environment } from './environment.interface';
+
+export const environment: Environment = {
+  production: true,
+  staging: false,
+  development: false,
+  apiUrl: '${API_URL}', // Replaced by build process with GitHub secret
+  apiKey: '${API_KEY}', // Replaced by build process with GitHub secret
+  features: {
+    enableNewInvoiceFlow: ${FEATURE_NEW_INVOICE_FLOW}, // From GitHub secrets
+    enableAdvancedReporting: ${FEATURE_ADVANCED_REPORTING},
+    enableBetaFeatures: false,
+    maintenanceMode: ${MAINTENANCE_MODE}
+  },
+  logging: {
+    level: 'warn',
+    enableConsoleLogging: false,
+    enableSentryLogging: true,
+    sentryDsn: '${SENTRY_DSN}'
+  },
+  monitoring: {
+    enablePerformanceMonitoring: true,
+    enableErrorTracking: true,
+    enableUserAnalytics: true
+  }
+};
+```
+
+#### Feature Flag Service
+
+```typescript
+// libs/core/environments/src/lib/feature-flag.service.ts
+import { Injectable } from '@angular/core';
+import { environment } from './environment';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class FeatureFlagService {
+  isEnabled(featureName: keyof typeof environment.features): boolean {
+    return environment.features[featureName];
+  }
+
+  isMaintenanceMode(): boolean {
+    return this.isEnabled('maintenanceMode');
+  }
+
+  canUseNewInvoiceFlow(): boolean {
+    return this.isEnabled('enableNewInvoiceFlow');
+  }
+
+  canViewAdvancedReports(): boolean {
+    return this.isEnabled('enableAdvancedReporting');
+  }
+
+  canAccessBetaFeatures(): boolean {
+    return this.isEnabled('enableBetaFeatures');
+  }
+
+  // Environment override capability for testing
+  overrideFeature(featureName: keyof typeof environment.features, value: boolean): void {
+    if (!environment.production) {
+      (environment.features as any)[featureName] = value;
+      console.warn(`Feature flag overridden: ${featureName} = ${value}`);
+    }
+  }
+}
+```
+
+### 15.2 Build Process Integration
+
+#### GitHub Actions Environment Replacement
+
+```yaml
+# .github/workflows/build-prod.yml
+name: Production Build
+on:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Replace Environment Variables
+        run: |
+          # Replace environment placeholders with GitHub secrets
+          sed -i "s|\${API_URL}|${{ secrets.PROD_API_URL }}|g" libs/core/environments/src/lib/environment.prod.ts
+          sed -i "s|\${API_KEY}|${{ secrets.PROD_API_KEY }}|g" libs/core/environments/src/lib/environment.prod.ts
+          sed -i "s|\${SENTRY_DSN}|${{ secrets.SENTRY_DSN }}|g" libs/core/environments/src/lib/environment.prod.ts
+          sed -i "s|\${FEATURE_NEW_INVOICE_FLOW}|${{ secrets.FEATURE_NEW_INVOICE_FLOW }}|g" libs/core/environments/src/lib/environment.prod.ts
+          sed -i "s|\${FEATURE_ADVANCED_REPORTING}|${{ secrets.FEATURE_ADVANCED_REPORTING }}|g" libs/core/environments/src/lib/environment.prod.ts
+          sed -i "s|\${MAINTENANCE_MODE}|${{ secrets.MAINTENANCE_MODE }}|g" libs/core/environments/src/lib/environment.prod.ts
+
+      - name: Build Application
+        run: |
+          npm ci
+          npm run build:prod
+```
+
+### 15.3 Environment Testing Override
+
+```typescript
+// libs/core/environments/src/lib/environment-override.service.ts
+import { Injectable } from '@angular/core';
+import { environment } from './environment';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class EnvironmentOverrideService {
+  private overrides = new Map<string, any>();
+
+  override(key: string, value: any): void {
+    if (environment.development || environment.staging) {
+      this.overrides.set(key, value);
+      console.info(`Environment override: ${key} = ${value}`);
+    } else {
+      console.warn('Environment overrides not allowed in production');
+    }
+  }
+
+  get<K extends keyof typeof environment>(key: K): typeof environment[K] {
+    return this.overrides.has(key as string)
+      ? this.overrides.get(key as string)
+      : environment[key];
+  }
+
+  clearOverrides(): void {
+    this.overrides.clear();
+  }
+}
+```
+
+---
+
+## 16. Performance Monitoring
+
+### 16.1 Error Tracking with Sentry
+
+**Team Agreement**: Prioritize error tracking with Sentry, implement performance monitoring in staging and production.
+
+#### Sentry Integration Service
+
+```typescript
+// libs/core/monitoring/src/lib/sentry.service.ts
+import { Injectable } from '@angular/core';
+import { environment } from '@avi-web/core/environments';
+import * as Sentry from '@sentry/angular';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class SentryService {
+  constructor() {
+    if (environment.logging.enableSentryLogging && environment.logging.sentryDsn) {
+      this.initializeSentry();
+    }
+  }
+
+  private initializeSentry(): void {
+    Sentry.init({
+      dsn: environment.logging.sentryDsn,
+      environment: this.getEnvironmentName(),
+      tracesSampleRate: environment.monitoring.enablePerformanceMonitoring ? 1.0 : 0,
+      replaysSessionSampleRate: 0.1,
+      replaysOnErrorSampleRate: 1.0,
+      beforeSend: (event) => this.filterSensitiveData(event)
+    });
+  }
+
+  private getEnvironmentName(): string {
+    if (environment.production) return 'production';
+    if (environment.staging) return 'staging';
+    return 'development';
+  }
+
+  private filterSensitiveData(event: any): any {
+    // Remove PII from error reports
+    if (event.request?.data) {
+      const sensitiveFields = ['password', 'ssn', 'email', 'creditCard'];
+      sensitiveFields.forEach(field => {
+        if (event.request.data[field]) {
+          event.request.data[field] = '[Filtered]';
+        }
+      });
+    }
+    return event;
+  }
+
+  captureError(error: Error, context?: Record<string, any>): void {
+    if (environment.logging.enableSentryLogging) {
+      Sentry.withScope(scope => {
+        if (context) {
+          Object.entries(context).forEach(([key, value]) => {
+            scope.setContext(key, value);
+          });
+        }
+        Sentry.captureException(error);
+      });
+    }
+  }
+
+  captureMessage(message: string, level: 'info' | 'warning' | 'error' = 'info'): void {
+    if (environment.logging.enableSentryLogging) {
+      Sentry.captureMessage(message, level);
+    }
+  }
+
+  setUser(user: { id: string; email?: string; username?: string }): void {
+    if (environment.logging.enableSentryLogging) {
+      Sentry.setUser({
+        id: user.id,
+        // Only include non-PII fields
+        username: user.username
+      });
+    }
+  }
+}
+```
+
+### 16.2 Performance Monitoring Service
+
+```typescript
+// libs/core/monitoring/src/lib/performance.service.ts
+import { Injectable } from '@angular/core';
+import { environment } from '@avi-web/core/environments';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class PerformanceService {
+  private performanceObserver?: PerformanceObserver;
+  private measurements = new Map<string, number>();
+
+  constructor() {
+    if (environment.monitoring.enablePerformanceMonitoring) {
+      this.initializePerformanceMonitoring();
+    }
+  }
+
+  private initializePerformanceMonitoring(): void {
+    // Monitor Core Web Vitals
+    if ('PerformanceObserver' in window) {
+      this.performanceObserver = new PerformanceObserver((list) => {
+        list.getEntries().forEach((entry) => {
+          this.handlePerformanceEntry(entry);
+        });
+      });
+
+      this.performanceObserver.observe({ type: 'navigation', buffered: true });
+      this.performanceObserver.observe({ type: 'paint', buffered: true });
+      this.performanceObserver.observe({ type: 'layout-shift', buffered: true });
+    }
+  }
+
+  private handlePerformanceEntry(entry: PerformanceEntry): void {
+    switch (entry.entryType) {
+      case 'navigation':
+        this.trackNavigationMetrics(entry as PerformanceNavigationTiming);
+        break;
+      case 'paint':
+        this.trackPaintMetrics(entry as PerformancePaintTiming);
+        break;
+      case 'layout-shift':
+        this.trackLayoutShift(entry as any);
+        break;
+    }
+  }
+
+  private trackNavigationMetrics(entry: PerformanceNavigationTiming): void {
+    const metrics = {
+      domContentLoaded: entry.domContentLoadedEventEnd - entry.domContentLoadedEventStart,
+      load: entry.loadEventEnd - entry.loadEventStart,
+      firstByte: entry.responseStart - entry.requestStart,
+      domInteractive: entry.domInteractive - entry.navigationStart
+    };
+
+    // Send alerts for slow performance
+    if (metrics.load > 3000) { // 3 seconds threshold
+      console.warn('Slow page load detected:', metrics.load + 'ms');
+      this.sendPerformanceAlert('slow_page_load', metrics.load);
+    }
+  }
+
+  private trackPaintMetrics(entry: PerformancePaintTiming): void {
+    if (entry.name === 'first-contentful-paint' && entry.startTime > 2500) {
+      this.sendPerformanceAlert('slow_first_paint', entry.startTime);
+    }
+  }
+
+  private trackLayoutShift(entry: any): void {
+    if (entry.value > 0.1) { // CLS threshold
+      this.sendPerformanceAlert('layout_shift', entry.value);
+    }
+  }
+
+  // Real-time performance alerts
+  private sendPerformanceAlert(type: string, value: number): void {
+    if (environment.staging || environment.production) {
+      // This would integrate with your monitoring service
+      console.error(`Performance Alert: ${type} = ${value}`);
+
+      // Future: Send to monitoring service
+      // this.monitoringService.sendAlert({ type, value, timestamp: Date.now() });
+    }
+  }
+
+  // Manual performance measurement
+  startMeasurement(name: string): void {
+    this.measurements.set(name, performance.now());
+  }
+
+  endMeasurement(name: string): number | undefined {
+    const start = this.measurements.get(name);
+    if (start) {
+      const duration = performance.now() - start;
+      this.measurements.delete(name);
+
+      if (environment.logging.level === 'debug') {
+        console.log(`Performance: ${name} took ${duration.toFixed(2)}ms`);
+      }
+
+      return duration;
+    }
+    return undefined;
+  }
+}
+```
+
+### 16.3 Component Performance Tracking
+
+```typescript
+// libs/core/monitoring/src/lib/performance-tracker.directive.ts
+import { Directive, Input, OnInit, OnDestroy, inject } from '@angular/core';
+import { PerformanceService } from './performance.service';
+
+@Directive({
+  selector: '[trackPerformance]',
+  standalone: true
+})
+export class PerformanceTrackerDirective implements OnInit, OnDestroy {
+  @Input() trackPerformance!: string;
+
+  private performanceService = inject(PerformanceService);
+
+  ngOnInit(): void {
+    if (this.trackPerformance) {
+      this.performanceService.startMeasurement(this.trackPerformance);
+    }
+  }
+
+  ngOnDestroy(): void {
+    if (this.trackPerformance) {
+      const duration = this.performanceService.endMeasurement(this.trackPerformance);
+
+      // Alert on slow component initialization
+      if (duration && duration > 1000) { // 1 second threshold
+        console.warn(`Slow component detected: ${this.trackPerformance} took ${duration.toFixed(2)}ms`);
+      }
+    }
+  }
+}
+
+// Usage:
+// <vp-invoice-import trackPerformance="invoice-import-component" />
+```
+
+---
+
+## 17. HTTP Interceptor Standards
+
+### 17.1 Base Interceptor Structure
+
+```typescript
+// libs/core/network/src/lib/interceptors/base.interceptor.ts
+import { HttpInterceptor, HttpRequest, HttpHandler, HttpEvent } from '@angular/common/http';
+import { Injectable } from '@angular/core';
+import { Observable } from 'rxjs';
+
+@Injectable()
+export abstract class BaseInterceptor implements HttpInterceptor {
+  intercept(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    return this.handleRequest(req, next);
+  }
+
+  protected abstract handleRequest(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>>;
+
+  protected cloneRequest(req: HttpRequest<any>, changes: Partial<HttpRequest<any>>): HttpRequest<any> {
+    return req.clone(changes);
+  }
+
+  protected shouldIntercept(req: HttpRequest<any>): boolean {
+    // Override in derived classes for specific URL patterns
+    return !req.url.includes('/assets/');
+  }
+}
+```
+
+### 17.2 Authentication Interceptor
+
+```typescript
+// libs/core/network/src/lib/interceptors/auth.interceptor.ts
+import { Injectable, inject } from '@angular/core';
+import { HttpRequest, HttpHandler, HttpEvent } from '@angular/common/http';
+import { Observable } from 'rxjs';
+import { BaseInterceptor } from './base.interceptor';
+import { AuthService } from '@avi-web/core/auth';
+
+@Injectable()
+export class AuthInterceptor extends BaseInterceptor {
+  private authService = inject(AuthService);
+
+  protected handleRequest(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    if (!this.shouldIntercept(req)) {
+      return next.handle(req);
+    }
+
+    const token = this.authService.getToken();
+    if (token && !this.hasAuthHeader(req)) {
+      const authReq = this.cloneRequest(req, {
+        setHeaders: {
+          Authorization: `Bearer ${token}`
+        }
+      });
+      return next.handle(authReq);
+    }
+
+    return next.handle(req);
+  }
+
+  private hasAuthHeader(req: HttpRequest<any>): boolean {
+    return req.headers.has('Authorization');
+  }
+
+  protected shouldIntercept(req: HttpRequest<any>): boolean {
+    return super.shouldIntercept(req) &&
+           req.url.includes('/api/') &&
+           !req.url.includes('/auth/login');
+  }
+}
+```
+
+### 17.3 Loading Interceptor
+
+```typescript
+// libs/core/network/src/lib/interceptors/loading.interceptor.ts
+import { Injectable, inject } from '@angular/core';
+import { HttpRequest, HttpHandler, HttpEvent } from '@angular/common/http';
+import { Observable } from 'rxjs';
+import { finalize } from 'rxjs/operators';
+import { BaseInterceptor } from './base.interceptor';
+import { LoadingService } from '@avi-web/core/ui';
+
+@Injectable()
+export class LoadingInterceptor extends BaseInterceptor {
+  private loadingService = inject(LoadingService);
+  private activeRequests = 0;
+
+  protected handleRequest(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    if (!this.shouldShowLoading(req)) {
+      return next.handle(req);
+    }
+
+    this.activeRequests++;
+    this.loadingService.setLoading(true);
+
+    return next.handle(req).pipe(
+      finalize(() => {
+        this.activeRequests--;
+        if (this.activeRequests === 0) {
+          this.loadingService.setLoading(false);
+        }
+      })
+    );
+  }
+
+  private shouldShowLoading(req: HttpRequest<any>): boolean {
+    // Don't show loading for background requests
+    return !req.headers.has('X-Skip-Loading') &&
+           this.shouldIntercept(req);
+  }
+}
+```
+
+### 17.4 Retry Interceptor
+
+```typescript
+// libs/core/network/src/lib/interceptors/retry.interceptor.ts
+import { Injectable, inject } from '@angular/core';
+import { HttpRequest, HttpHandler, HttpEvent, HttpErrorResponse } from '@angular/common/http';
+import { Observable, throwError, timer } from 'rxjs';
+import { retryWhen, concatMap, take } from 'rxjs/operators';
+import { BaseInterceptor } from './base.interceptor';
+import { LoggerService } from '@avi-web/core/logging';
+
+@Injectable()
+export class RetryInterceptor extends BaseInterceptor {
+  private logger = inject(LoggerService);
+  private readonly maxRetries = 3;
+  private readonly retryDelay = 1000;
+
+  protected handleRequest(req: HttpRequest<any>, next: HttpHandler): Observable<HttpEvent<any>> {
+    if (!this.shouldRetry(req)) {
+      return next.handle(req);
+    }
+
+    return next.handle(req).pipe(
+      retryWhen(errors => errors.pipe(
+        concatMap((error: HttpErrorResponse, attempt: number) => {
+          if (attempt >= this.maxRetries || !this.isRetryableError(error)) {
+            return throwError(() => error);
+          }
+
+          this.logger.warn(
+            `Request failed, retrying... (${attempt + 1}/${this.maxRetries})`,
+            { url: req.url, error: error.message }
+          );
+
+          return timer(this.retryDelay * (attempt + 1));
+        }),
+        take(this.maxRetries)
+      ))
+    );
+  }
+
+  private shouldRetry(req: HttpRequest<any>): boolean {
+    return req.method === 'GET' &&
+           this.shouldIntercept(req) &&
+           !req.headers.has('X-No-Retry');
+  }
+
+  private isRetryableError(error: HttpErrorResponse): boolean {
+    return error.status >= 500 ||
+           error.status === 0 ||
+           error.status === 408 ||
+           error.status === 429;
+  }
+}
+```
+
+### 17.5 Interceptor Registration
+
+```typescript
+// libs/core/network/src/lib/network.providers.ts
+import { HTTP_INTERCEPTORS } from '@angular/common/http';
+import { Provider } from '@angular/core';
+import { AuthInterceptor } from './interceptors/auth.interceptor';
+import { LoadingInterceptor } from './interceptors/loading.interceptor';
+import { RetryInterceptor } from './interceptors/retry.interceptor';
+import { ErrorInterceptor } from './interceptors/error.interceptor';
+
+export const networkProviders: Provider[] = [
+  {
+    provide: HTTP_INTERCEPTORS,
+    useClass: AuthInterceptor,
+    multi: true
+  },
+  {
+    provide: HTTP_INTERCEPTORS,
+    useClass: LoadingInterceptor,
+    multi: true
+  },
+  {
+    provide: HTTP_INTERCEPTORS,
+    useClass: RetryInterceptor,
+    multi: true
+  },
+  {
+    provide: HTTP_INTERCEPTORS,
+    useClass: ErrorInterceptor,
+    multi: true
+  }
+];
+```
+
+---
+
+## 18. Bundle Size and Performance Budgets
+
+### 18.1 Angular Performance Budgets
+
+```json
+// angular.json - Performance budgets configuration
+{
+  "projects": {
+    "vendor-portal": {
+      "architect": {
+        "build": {
+          "configurations": {
+            "production": {
+              "budgets": [
+                {
+                  "type": "initial",
+                  "maximumWarning": "2mb",
+                  "maximumError": "5mb"
+                },
+                {
+                  "type": "anyComponentStyle",
+                  "maximumWarning": "6kb",
+                  "maximumError": "10kb"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### 18.2 Bundle Analysis Service
+
+```typescript
+// libs/core/performance/src/lib/bundle-analysis.service.ts
+import { Injectable } from '@angular/core';
+
+@Injectable({
+  providedIn: 'root'
+})
+export class BundleAnalysisService {
+  private bundleMetrics = {
+    initialLoadTime: 0,
+    totalBundleSize: 0,
+    lazyLoadedChunks: 0
+  };
+
+  analyzeBundlePerformance(): void {
+    if (!performance.getEntriesByType) return;
+
+    const navigationEntries = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
+    if (navigationEntries.length > 0) {
+      const entry = navigationEntries[0];
+      this.bundleMetrics.initialLoadTime = entry.loadEventEnd - entry.navigationStart;
+    }
+
+    // Monitor resource loading
+    const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+    const jsResources = resources.filter(r => r.name.endsWith('.js'));
+
+    this.bundleMetrics.totalBundleSize = jsResources.reduce((total, resource) => {
+      return total + (resource.transferSize || 0);
+    }, 0);
+
+    this.bundleMetrics.lazyLoadedChunks = jsResources.filter(r =>
+      r.name.includes('chunk') && r.startTime > 1000
+    ).length;
+
+    this.reportBundleMetrics();
+  }
+
+  private reportBundleMetrics(): void {
+    console.group('Bundle Performance Metrics');
+    console.log('Initial Load Time:', this.bundleMetrics.initialLoadTime + 'ms');
+    console.log('Total Bundle Size:', (this.bundleMetrics.totalBundleSize / 1024 / 1024).toFixed(2) + 'MB');
+    console.log('Lazy Loaded Chunks:', this.bundleMetrics.lazyLoadedChunks);
+    console.groupEnd();
+
+    // Alert on performance issues
+    if (this.bundleMetrics.initialLoadTime > 3000) {
+      console.warn('⚠️ Slow initial load time detected');
+    }
+    if (this.bundleMetrics.totalBundleSize > 2 * 1024 * 1024) { // 2MB
+      console.warn('⚠️ Large bundle size detected');
+    }
+  }
+
+  getBundleMetrics() {
+    return { ...this.bundleMetrics };
+  }
+}
+```
+
+### 18.3 Lazy Loading Strategy
+
+```typescript
+// apps/vendor-portal/src/app/app.routes.ts
+import { Routes } from '@angular/router';
+
+export const routes: Routes = [
+  {
+    path: '',
+    redirectTo: '/dashboard',
+    pathMatch: 'full'
+  },
+  {
+    path: 'dashboard',
+    loadComponent: () => import('@avi-web/vendor-portal-libs/home').then(m => m.HomeComponent),
+    title: 'Dashboard'
+  },
+  {
+    path: 'accounts',
+    loadChildren: () => import('@avi-web/vendor-portal-libs/accounts').then(m => m.AccountRoutes),
+    title: 'Accounts'
+  },
+  {
+    path: 'invoices',
+    loadChildren: () => import('@avi-web/vendor-portal-libs/invoices').then(m => m.InvoiceRoutes),
+    title: 'Invoices'
+  },
+  // Preload critical routes
+  {
+    path: 'reports',
+    loadChildren: () => import('@avi-web/vendor-portal-libs/reports').then(m => m.ReportRoutes),
+    data: { preload: true }
+  }
+];
+```
+
+### 18.4 Tree Shaking Optimization
+
+```typescript
+// Example of tree-shaking friendly imports
+// ❌ Avoid - imports entire library
+import * as _ from 'lodash';
+
+// ✅ Good - import only what you need
+import { debounce } from 'lodash-es';
+import { map } from 'rxjs/operators';
+
+// ✅ Good - specific material module imports
+import { MatButtonModule } from '@angular/material/button';
+import { MatFormFieldModule } from '@angular/material/form-field';
+
+// Create utility functions that tree-shake well
+export const arrayUtils = {
+  unique: <T>(array: T[]): T[] => [...new Set(array)],
+  groupBy: <T, K extends keyof T>(array: T[], key: K): Record<string, T[]> => {
+    return array.reduce((groups, item) => {
+      const group = String(item[key]);
+      groups[group] = groups[group] || [];
+      groups[group].push(item);
+      return groups;
+    }, {} as Record<string, T[]>);
+  }
+};
+```
+
+---
+
+## 19. ESLint/Prettier Configuration
+
+### 19.1 ESLint Configuration
+
+```javascript
+// eslint.config.js
+import js from '@eslint/js';
+import typescript from '@typescript-eslint/eslint-plugin';
+import typescriptParser from '@typescript-eslint/parser';
+import angular from '@angular-eslint/eslint-plugin';
+import angularTemplate from '@angular-eslint/eslint-plugin-template';
+
+export default [
+  js.configs.recommended,
+  {
+    files: ['**/*.ts'],
+    languageOptions: {
+      parser: typescriptParser,
+      parserOptions: {
+        project: './tsconfig.json',
+        ecmaVersion: 2022,
+        sourceType: 'module'
+      }
+    },
+    plugins: {
+      '@typescript-eslint': typescript,
+      '@angular-eslint': angular
+    },
+    rules: {
+      // TypeScript specific rules
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
+      '@typescript-eslint/no-explicit-any': 'warn',
+      '@typescript-eslint/explicit-function-return-type': 'off',
+      '@typescript-eslint/explicit-module-boundary-types': 'off',
+      '@typescript-eslint/no-inferrable-types': 'error',
+      '@typescript-eslint/prefer-readonly': 'error',
+
+      // Angular specific rules
+      '@angular-eslint/component-class-suffix': ['error', { suffixes: ['Component', 'Directive', 'Pipe'] }],
+      '@angular-eslint/directive-class-suffix': 'error',
+      '@angular-eslint/prefer-on-push-component-change-detection': 'warn',
+      '@angular-eslint/use-injectable-provided-in': 'error',
+      '@angular-eslint/no-input-rename': 'error',
+      '@angular-eslint/no-output-rename': 'error',
+
+      // General code quality
+      'no-console': ['warn', { allow: ['warn', 'error'] }],
+      'prefer-const': 'error',
+      'curly': 'error',
+      'eqeqeq': ['error', 'always'],
+      'no-var': 'error',
+      'prefer-arrow-callback': 'error',
+      'prefer-template': 'error'
+    }
+  },
+  {
+    files: ['**/*.html'],
+    plugins: {
+      '@angular-eslint/template': angularTemplate
+    },
+    rules: {
+      '@angular-eslint/template/accessibility-alt-text': 'error',
+      '@angular-eslint/template/accessibility-elements-content': 'error',
+      '@angular-eslint/template/accessibility-label-has-associated-control': 'error',
+      '@angular-eslint/template/click-events-have-key-events': 'error',
+      '@angular-eslint/template/mouse-events-have-key-events': 'error',
+      '@angular-eslint/template/no-autofocus': 'error',
+      '@angular-eslint/template/no-distracting-elements': 'error'
+    }
+  },
+  {
+    files: ['**/*.spec.ts', '**/*.test.ts'],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'off',
+      'no-console': 'off'
+    }
+  }
+];
+```
+
+### 19.2 Prettier Configuration
+
+```json
+// .prettierrc
+{
+  "printWidth": 120,
+  "tabWidth": 2,
+  "useTabs": false,
+  "semi": true,
+  "singleQuote": true,
+  "quoteProps": "as-needed",
+  "trailingComma": "es5",
+  "bracketSpacing": true,
+  "bracketSameLine": false,
+  "arrowParens": "avoid",
+  "endOfLine": "lf",
+  "htmlWhitespaceSensitivity": "css",
+  "embeddedLanguageFormatting": "auto"
+}
+```
+
+```json
+// .prettierignore
+# Build outputs
+dist/
+build/
+.angular/
+
+# Dependencies
+node_modules/
+
+# Generated files
+*.generated.ts
+
+# Documentation
+README.md
+CHANGELOG.md
+
+# Configuration files that should maintain specific formatting
+package-lock.json
+yarn.lock
+```
+
+### 19.3 VS Code Integration
+
+```json
+// .vscode/settings.json
+{
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+  "editor.formatOnSave": true,
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": true,
+    "source.organizeImports": true
+  },
+  "typescript.preferences.includePackageJsonAutoImports": "off",
+  "html.format.enable": false,
+  "typescript.format.enable": false,
+  "json.format.enable": false
+}
+```
+
+---
+
+## 20. Pre-commit Hooks
+
+### 20.1 Husky Configuration
+
+```json
+// package.json
+{
+  "scripts": {
+    "prepare": "husky install"
+  },
+  "devDependencies": {
+    "husky": "^8.0.0",
+    "lint-staged": "^13.0.0",
+    "@commitlint/cli": "^17.0.0",
+    "@commitlint/config-conventional": "^17.0.0"
+  }
+}
+```
+
+```bash
+# .husky/pre-commit
+#!/usr/bin/env sh
+. "$(dirname -- "$0")/_/husky.sh"
+
+npx lint-staged
+```
+
+```bash
+# .husky/commit-msg
+#!/usr/bin/env sh
+. "$(dirname -- "$0")/_/husky.sh"
+
+npx --no -- commitlint --edit ${1}
+```
+
+### 20.2 Lint-staged Configuration
+
+```json
+// .lintstagedrc.json
+{
+  "*.{ts,html}": [
+    "eslint --fix",
+    "prettier --write"
+  ],
+  "*.{json,scss,css,md}": [
+    "prettier --write"
+  ],
+  "*.ts": [
+    "npm run test:affected -- --passWithNoTests"
+  ]
+}
+```
+
+### 20.3 Commit Message Standards
+
+```javascript
+// commitlint.config.js
+module.exports = {
+  extends: ['@commitlint/config-conventional'],
+  rules: {
+    'type-enum': [
+      2,
+      'always',
+      [
+        'feat',     // New feature
+        'fix',      // Bug fix
+        'docs',     // Documentation
+        'style',    // Formatting changes
+        'refactor', // Code refactoring
+        'test',     // Adding tests
+        'chore',    // Maintenance tasks
+        'perf',     // Performance improvements
+        'ci',       // CI/CD changes
+        'build'     // Build system changes
+      ]
+    ],
+    'scope-enum': [
+      2,
+      'always',
+      [
+        'core',
+        'vendor-portal',
+        'drasi',
+        'vending-routes',
+        'agora',
+        'shared',
+        'auth',
+        'ui',
+        'network',
+        'testing',
+        'build',
+        'deps'
+      ]
+    ],
+    'subject-max-length': [2, 'always', 72],
+    'body-max-line-length': [2, 'always', 100]
+  }
+};
+```
+
+### 20.4 Pre-commit Quality Gates
+
+```javascript
+// scripts/pre-commit-quality-check.js
+const { execSync } = require('child_process');
+
+function runCommand(command) {
+  try {
+    const result = execSync(command, { encoding: 'utf-8' });
+    return { success: true, output: result };
+  } catch (error) {
+    return { success: false, output: error.message };
+  }
+}
+
+function checkQualityGates() {
+  console.log('🔍 Running pre-commit quality checks...\n');
+
+  // 1. Lint check
+  console.log('📝 Running ESLint...');
+  const lintResult = runCommand('npx eslint . --max-warnings 0');
+  if (!lintResult.success) {
+    console.error('❌ ESLint failed:', lintResult.output);
+    process.exit(1);
+  }
+  console.log('✅ ESLint passed\n');
+
+  // 2. Type check
+  console.log('🔧 Running TypeScript compiler...');
+  const tscResult = runCommand('npx tsc --noEmit');
+  if (!tscResult.success) {
+    console.error('❌ TypeScript compilation failed:', tscResult.output);
+    process.exit(1);
+  }
+  console.log('✅ TypeScript check passed\n');
+
+  // 3. Format check
+  console.log('🎨 Checking code formatting...');
+  const formatResult = runCommand('npx prettier --check .');
+  if (!formatResult.success) {
+    console.error('❌ Code formatting issues found. Run "npm run format" to fix.');
+    process.exit(1);
+  }
+  console.log('✅ Code formatting is correct\n');
+
+  // 4. Test affected code
+  console.log('🧪 Running affected tests...');
+  const testResult = runCommand('npx nx affected:test --passWithNoTests');
+  if (!testResult.success) {
+    console.error('❌ Tests failed:', testResult.output);
+    process.exit(1);
+  }
+  console.log('✅ All affected tests passed\n');
+
+  console.log('🎉 All quality checks passed! Commit proceeding...');
+}
+
+checkQualityGates();
+```
+
+---
+
+## 21. Quick Reference
+
+### 21.1 Command Cheat Sheet
+
+#### Development Commands
+```bash
+# Start development server
+npm start
+
+# Run tests
+npm test
+npm run test:watch
+npm run test:affected
+
+# Lint and format
+npm run lint
+npm run lint:fix
+npm run format
+
+# Build
+npm run build
+npm run build:prod
+
+# E2E testing
+npm run e2e
+npm run e2e:smoke
+```
+
+#### Nx Commands
+```bash
+# Generate library
+npx nx g @nx/angular:library my-feature --directory=libs/vendor-portal-libs
+
+# Generate component
+npx nx g @nx/angular:component my-component --project=vendor-portal-libs-shared
+
+# Run specific project
+npx nx serve vendor-portal
+npx nx test vendor-portal-libs-accounts
+
+# Build affected projects
+npx nx affected:build
+npx nx affected:test
+```
+
+### 21.2 Import Path Quick Reference
+
+```typescript
+// Core libraries
+import { AuthService } from '@avi-web/core/auth';
+import { LoggerService } from '@avi-web/core/logging';
+import { LoadingSpinnerComponent } from '@avi-web/core/ui';
+
+// Feature libraries
+import { AccountStore } from '@avi-web/vendor-portal-libs/shared';
+import { InvoiceImportComponent } from '@avi-web/vendor-portal-libs/invoices';
+import { HomeComponent } from '@avi-web/vendor-portal-libs/home';
+
+// Environment and configuration
+import { environment } from '@avi-web/core/environments';
+import { FeatureFlagService } from '@avi-web/core/environments';
+```
+
+### 21.3 Component Template Quick Reference
+
+```html
+<!-- Modern control flow -->
+@if (loading()) {
+  <core-loading-spinner />
+}
+
+@switch (viewState()) {
+  @case ('loading') {
+    <div>Loading...</div>
+  }
+  @case ('error') {
+    <core-error-message [error]="error()" />
+  }
+  @case ('success') {
+    <div>Content loaded</div>
+  }
+}
+
+@for (item of items(); track item.id) {
+  <div>{{ item.name }}</div>
+} @empty {
+  <div>No items found</div>
+}
+
+<!-- Accessibility and testing -->
+<button
+  mat-raised-button
+  color="primary"
+  [disabled]="isProcessing()"
+  data-testid="submit-button"
+  aria-describedby="submit-help"
+>
+  Submit
+</button>
+```
+
+### 21.4 Signal Store Quick Reference
+
+```typescript
+export const MyStore = signalStore(
+  { providedIn: 'root' },
+  withState(initialState),
+  withEntities<MyEntity>(),
+  withComputed(({ entities, selectedId }) => ({
+    selectedEntity: computed(() => entities()[selectedId()]),
+    entityCount: computed(() => Object.keys(entities()).length)
+  })),
+  withMethods((store) => ({
+    async loadEntities(): Promise<void> {
+      // Implementation
+    },
+    selectEntity(id: number): void {
+      patchState(store, { selectedId: id });
+    }
+  }))
+);
+```
+
+### 21.5 Testing Quick Reference
+
+```typescript
+// Component testing setup
+beforeEach(() => {
+  TestBed.configureTestingModule({
+    providers: [
+      ComponentUnderTest, // No fixtures - component in providers
+      provideAutoSpy(DependencyService, {
+        observablePropsToSpyOn: ['data$'],
+        methodsToSpyOn: ['getData']
+      })
+    ]
+  });
+
+  component = TestBed.inject(ComponentUnderTest);
+  serviceSpy = TestBed.inject(DependencyService) as Spy<DependencyService>;
+});
+
+// Test structure
+it('should do something', () => {
+  // GIVEN
+  const mockData = createFakeData();
+  serviceSpy.getData.mockReturnValue(of(mockData));
+
+  // WHEN
+  component.loadData();
+
+  // THEN
+  expect(component.data()).toEqual(mockData);
+});
+```
+
+### 21.6 Error Handling Quick Reference
+
+```typescript
+// Global error handling
+constructor() {
+  // Set up global error handler
+  inject(ErrorHandler); // Will be GlobalErrorHandler
+}
+
+// Component error handling
+async loadData(): Promise<void> {
+  try {
+    this.loading.set(true);
+    const data = await this.dataService.getData();
+    this.data.set(data);
+  } catch (error) {
+    this.logger.error('Failed to load data', error);
+    this.errorMessage.set('Unable to load data. Please try again.');
+  } finally {
+    this.loading.set(false);
+  }
+}
+
+// HTTP error handling
+// Errors are automatically handled by ErrorInterceptor
+// Component just needs to handle the error state
+```
